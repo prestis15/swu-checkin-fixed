@@ -1,10 +1,18 @@
 import json
 import os
+import sys
 import time
 
 import requests
 
-from get_info import get_dormitory, get_student_id, get_token, get_transition_today
+from get_info import (
+    ApiError,
+    TokenExpired,
+    get_dormitory,
+    get_student_id,
+    get_token,
+    get_transition_today,
+)
 from verify import verify
 
 _session = requests.Session()
@@ -13,12 +21,8 @@ _session.trust_env = False
 # 网络类异常（GitHub Runner 在美国，访问 SWU 容易超时/断连）
 NET_ERRORS = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
 
-DEFAULT_TIMEOUT = 20   # 秒，原为 10，跨境访问容易不够
+DEFAULT_TIMEOUT = 20   # 秒，跨境访问容易不够
 DEFAULT_RETRIES = 3    # 网络错误自动重试次数
-
-
-class TokenExpired(Exception):
-    """fighter-auth-token 失效（接口返回 code=401）。"""
 
 
 def _vacation_enable(token, timeout):
@@ -27,7 +31,10 @@ def _vacation_enable(token, timeout):
     url = 'https://of.swu.edu.cn/gateway/fighter-baida/api/flow-ext/start-process-instance-by-key'
     params = {'processDefinitionKey': 'XSQJXJ'}
     response = _session.post(headers=headers, params=params, json={}, url=url, timeout=timeout)
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError:
+        raise ApiError("请假状态接口返回的不是 JSON（HTTP %s）" % response.status_code)
     code = body.get("code")
     if code == 401:
         raise TokenExpired(body.get("msg") or "登录信息失效")
@@ -83,10 +90,12 @@ def _verify_location(token, address, lat, lng, timeout):
     )
     try:
         payload = response.json()
-    except Exception:
+    except ValueError:
         return None, "验证接口返回无法解析"
     if payload.get("code") == 401:
         raise TokenExpired(payload.get("msg") or "登录信息失效")
+    if payload.get("code") != 200:
+        return None, payload.get("msg") or "验证接口返回异常"
     data = payload.get("data") or {}
     return data.get("isArea"), (data.get("tip") or "")
 
@@ -112,9 +121,10 @@ def _pick_checkin_location(token, address, lat, lng, timeout):
     return lat, lng
 
 
-def _checkin_post(token, timeout):
+def _checkin_post(token, timeout, transition_today=None):
     """提交今日签到。网络异常会向上抛出，由外层重试。"""
-    transition_today = get_transition_today(token, timeout)
+    if transition_today is None:
+        transition_today = get_transition_today(token, timeout)
     if transition_today is None:
         return None
 
@@ -175,8 +185,18 @@ def _checkin_post(token, timeout):
             "tip": "当前在签到范围内"
         }
     }
-    return _session.post(url, headers=headers, params=params,
-                         data=json.dumps(payload), timeout=timeout).json()["data"]
+    response = _session.post(url, headers=headers, params=params,
+                             data=json.dumps(payload), timeout=timeout)
+    try:
+        saved = response.json()
+    except ValueError:
+        raise ApiError("提交签到接口返回的不是 JSON（HTTP %s）" % response.status_code)
+    if saved.get("code") == 401:
+        raise TokenExpired(saved.get("msg") or "登录信息失效")
+    if saved.get("code") != 200:
+        # 学校侧表单校验失败/接口变更：不要谎报成功
+        raise ApiError("提交签到失败：code=%s msg=%s" % (saved.get("code"), saved.get("msg") or ""))
+    return saved.get("data")
 
 
 def _check_in_once(username, password, timeout):
@@ -191,7 +211,6 @@ def _check_in_once(username, password, timeout):
         return 3
 
     token = get_token(username, password, timeout)
-
     return _check_in_with_token(token, timeout)
 
 
@@ -201,19 +220,20 @@ def _check_in_with_token(token, timeout):
         if _vacation_enable(token, timeout):
             return 5
         transition_today = get_transition_today(token, timeout)
+        if not transition_today:
+            return 0
+        if transition_today.get("qdzt") == "已签到":
+            return 2
+        _checkin_post(token, timeout, transition_today)
+        return 1
     except TokenExpired:
         return 6
-    except (TypeError, KeyError, IndexError):
-        # data 为 null 说明 token 无效/已过期
-        return 6
-
-    if not transition_today:
-        return 0
-    if transition_today.get("qdzt") == "已签到":
-        return 2
-
-    _checkin_post(token, timeout)
-    return 1
+    except ApiError as exc:
+        print("  [接口异常] %s" % exc, flush=True)
+        return 7
+    except (KeyError, TypeError, IndexError, ValueError) as exc:
+        print("  [接口结构异常] %s: %s" % (type(exc).__name__, exc), flush=True)
+        return 7
 
 
 def check_in(username=None, password=None, timeout: int = DEFAULT_TIMEOUT,
@@ -221,7 +241,7 @@ def check_in(username=None, password=None, timeout: int = DEFAULT_TIMEOUT,
     """执行签到，网络异常时自动重试。
 
     传入 token 时跳过登录，直接用该 token 打卡。
-    返回码：0 无任务 / 1 成功 / 2 已签到 / 3 账号错误 / 4 网络错误 / 5 请假中 / 6 token 失效
+    返回码：0 无任务 / 1 成功 / 2 已签到 / 3 账号错误 / 4 网络错误 / 5 请假中 / 6 token 失效 / 7 接口异常
     """
     for attempt in range(1, retries + 1):
         try:
@@ -235,14 +255,43 @@ def check_in(username=None, password=None, timeout: int = DEFAULT_TIMEOUT,
     return 4
 
 
+MESSAGES = {
+    0: "今日暂无签到任务。",
+    1: "签到成功。",
+    2: "今日已签到，无需重复操作。",
+    3: "账号或密码验证失败，请检查后重试。",
+    4: "连接错误或请求超时，请稍后重试。",
+    5: "请假中，请检查是否有打卡任务。",
+    6: "登录凭证已失效，请重新扫码获取 fighter-auth-token。",
+    7: "学校接口返回异常，请查看日志中的 code/msg。",
+}
+
+
+def _read_token_from_cache():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".token_cache")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 if __name__ == "__main__":
+    # Windows 控制台默认 GBK，输出中文/emoji 会 UnicodeEncodeError
+    if sys.platform == "win32":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     print("开始执行签到...")
     user = os.getenv("SWU_USERNAME", "").strip()
     pwd = os.getenv("SWU_PASSWORD", "").strip()
-    token = os.getenv("SWU_TOKEN", "").strip()
+    token = os.getenv("SWU_TOKEN", "").strip() or _read_token_from_cache()
 
     if token:
-        print("已从环境变量读取登录凭证（SWU_TOKEN），跳过登录。")
+        print("已读取登录凭证（SWU_TOKEN / .token_cache），跳过登录。")
         result = check_in(token=token)
     elif user and pwd:
         print("已从环境变量读取账号密码。")
@@ -251,13 +300,6 @@ if __name__ == "__main__":
         print("缺少登录信息：请设置 SWU_TOKEN，或同时设置 SWU_USERNAME / SWU_PASSWORD。")
         raise SystemExit(1)
 
-    message_map = {
-        0: "今日暂无签到任务。",
-        1: "签到成功。",
-        2: "今日已签到，无需重复操作。",
-        3: "账号或密码验证失败，请检查后重试。",
-        4: "连接错误或请求超时，请稍后重试。",
-        5: "请假中，请检查是否有打卡任务。",
-        6: "登录凭证已失效，请重新扫码获取 fighter-auth-token。",
-    }
-    print(message_map.get(result))
+    print(MESSAGES.get(result, "未知结果（返回码 %s）。" % result))
+    # 0/1/2/5 视为正常；3/4/6/7 用非零退出码，便于 Actions/cron-job 发现失败
+    raise SystemExit(0 if result in (0, 1, 2, 5) else result)

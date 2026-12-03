@@ -19,6 +19,12 @@ TO_CAS = ('https://of.swu.edu.cn/gateway/fighter-middle/api/integrate/uaap/cas/t
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     s = requests.Session()
     s.headers.update({'User-Agent': UA})
     s.trust_env = False

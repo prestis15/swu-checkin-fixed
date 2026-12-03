@@ -5,6 +5,15 @@ import urllib.parse
 from io import BytesIO
 from des import strEnc
 
+
+class TokenExpired(Exception):
+    """fighter-auth-token 失效（接口返回 code=401）。"""
+
+
+class ApiError(Exception):
+    """学校接口返回非 200 业务码（参数/服务端变更，不等于 token 失效）。"""
+
+
 # of.swu.edu.cn 联邦登录入口（不跟随重定向时，Location 里带 state）
 START_URL = (
     "https://of.swu.edu.cn/cas/oauth/login/SWU_CAS2_FEDERAL?service="
@@ -151,23 +160,46 @@ def get_token(username: str, password: str, timeout=10):
     return token_response["data"]
 
 
+def _payload(response, action):
+    """解析接口 JSON；401 抛 TokenExpired，其它非 200 抛 ApiError。"""
+    try:
+        body = response.json()
+    except ValueError:
+        raise ApiError("%s：接口返回的不是 JSON（HTTP %s）" % (action, response.status_code))
+    code = body.get("code")
+    if code == 401:
+        raise TokenExpired(body.get("msg") or "登录信息失效")
+    if code != 200:
+        raise ApiError("%s失败：code=%s msg=%s" % (action, code, body.get("msg") or ""))
+    return body
+
+
 def get_student_id(token, timeout=10):
     url = "https://of.swu.edu.cn/gateway/fighter-middle/api/auth/user?appType=fighter-portal"
     headers = {"fighter-auth-token": token}
-    student_id = _session.get(url, headers=headers, timeout=timeout).json()["data"]["subject"]["username"]
-    return student_id
+    body = _payload(_session.get(url, headers=headers, timeout=timeout), "获取学号")
+    username = ((body.get("data") or {}).get("subject") or {}).get("username")
+    if not username:
+        raise ApiError("获取学号失败：返回里没有 subject.username")
+    return username
 
 
 def get_dormitory(token, timeout=10):
     url = "https://of.swu.edu.cn/gateway/fighter-baida/api/cqlc/getDormitory"
     headers = {"fighter-auth-token": token, "Content-Type": "application/json;charset=UTF-8"}
     response = _session.post(url, headers=headers, data=json.dumps({}), timeout=timeout)
-    return response.json()
+    return _payload(response, "获取宿舍信息")
 
 
 def get_transition_today(token, timeout=10):
-    url = "https://of.swu.edu.cn//gateway/fighter-baida/api/cqtj/getTransitionByToday"
+    """查询今日打卡任务。
+
+    注意：2026-12 起该接口只认 query 参数（pageNum/pageSize），
+    放在 body 里会返回 code=13「方法参数不合法」，即使 token 有效也会误判为失效。
+    """
+    url = "https://of.swu.edu.cn/gateway/fighter-baida/api/cqtj/getTransitionByToday"
     headers = {"fighter-auth-token": token}
-    data = {"pageNum": 1, "pageSize": 1}
-    response = _session.post(url, headers=headers, data=data, timeout=timeout).json()["data"]["records"]
-    return response[0] if response else None
+    params = {"pageNum": 1, "pageSize": 1}
+    body = _payload(_session.post(url, headers=headers, params=params, timeout=timeout), "查询今日打卡任务")
+    records = (body.get("data") or {}).get("records") or []
+    return records[0] if records else None

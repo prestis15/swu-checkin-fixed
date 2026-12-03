@@ -8,7 +8,7 @@
 
 ## 🔴 重要变更（2026-12-02）
 
-**学校的统一身份认证（西大 2.0 认证）登录链路已失效**，账号密码方式暂时无法使用：
+**2026-12-02 学校的统一身份认证（西大 2.0 认证）登录链路故障**，账号密码方式无法稳定拿到 token：
 
 ```
 of.swu.edu.cn 生成的 redirect_uri 带 :443
@@ -17,16 +17,59 @@ uaaap.swu.edu.cn 拒绝 → 「未认证授权的服务」
 ```
 
 表现为：`verify()` 能通过（idm 登录正常），但拿不到 `fighter-auth-token`，打卡流程走不完。
+2026-12-03 复查入口已恢复 302，但 `exchange-token` 是否恢复仍需真实账号验证。
 
-**因此本项目改为：扫码获取 token → 用 token 直接打卡（完全跳过登录）。**
+**因此本项目主方案为：扫码获取 token → 用 token 直接打卡（完全跳过登录）。**
 
 | 方案 | 状态 |
 |---|---|
 | ❌ 账号密码（原统一认证）| 学校侧故障，暂不可用 |
-| ✅ **扫码获取 token** | **当前唯一可用方案** |
+| ✅ **扫码获取 token** | **当前主方案（最稳）** |
 | ✅ 扫码登录 | 钉钉扫 of.swu.edu.cn 的二维码 |
 
 > 学校修好登录后，删除 `SWU_TOKEN` 即可自动回退到账号密码方式，**代码不用改**。
+
+> **2026-12-03 复查**：`python check_login_status.py` 显示联邦登录入口已恢复 302，
+> 但账号密码方式能否真正换到 token 仍可能卡在 `exchange-token`；**扫码 token 仍是当前最稳的方案**。
+
+### 🔑 获取 token 的完整路径（三选一）
+
+> 旧版 README 让你双击 `get_token.bat`，但这两个 `.bat` 之前被 `.gitignore` 屏蔽、**根本没进仓库**——这就是「按 README 的快捷方式取 token 失败」的原因。现在已补进仓库。
+
+#### 路径 A：双击 `get_token.bat`（Windows 推荐，最简单）
+
+1. 双击仓库根目录的 **`get_token.bat`**
+2. 脚本自动打开一个独立 Chrome 窗口，进入 `https://of.swu.edu.cn/`
+3. 点右上角「登录」→ 用**钉钉扫码**
+4. 登录成功后脚本自动读取 token → 保存到 `.token_cache` → 立即验证并尝试打卡
+5. 看到 `✅ token 有效，学号: ...` 即成功；以后每天双击 `run_checkin.bat`
+
+#### 路径 B：手动 F12 复制（所有系统通用）
+
+1. Chrome / Edge 打开 <https://of.swu.edu.cn/>
+2. 点「登录」→ 钉钉扫码，直到进入门户首页
+3. 按 `F12` → 切到 `Console`（控制台），粘贴这一行后回车：
+
+   ```js
+   copy(localStorage.getItem('access_token')||sessionStorage.getItem('access_token'))
+   ```
+
+4. 此时 token 已在剪贴板。在仓库根目录新建 **`.token_cache`** 文件，把 token 粘进去（只放一行，不要引号/空格）
+5. 双击 `check_token.bat`（或 `python check_token.py`）验证；看到学号/宿舍/今日任务即有效
+
+> **第 3 步返回 `null` 怎么办？**
+> - `F12` → `Application`（应用）→ `Storage` → `Local Storage` **和** `Session Storage` → `https://of.swu.edu.cn`，找 key `access_token`；
+> - 仍未找到：`Network`（网络）→ 点任意 `/fighter-...` 请求 → `Request Headers` → 复制 `fighter-auth-token` 请求头的值；
+> - 必须在 `of.swu.edu.cn` 页面里执行；登录页 `idm.swu.edu.cn` / `uaaap.swu.edu.cn` 的存储里没有它。
+
+#### 路径 C：配到 GitHub Actions（云端全自动）
+
+1. 先按 A 或 B 拿到 token
+2. 仓库 → `Settings` → `Secrets and variables` → `Actions` → `New repository secret`
+3. Name 填 **`SWU_TOKEN`**，Secret 填 token
+4. 之后 Actions 每天用这个 token 打卡；日志出现返回码 `6` 就是 token 失效，换新即可
+
+> token 是一串字符（**长度不固定**，常见 16 位）。不要带 `fighter-auth-token:` 前缀、引号或空格。
 
 ### ⚠️ 使用须知（重要）
 
@@ -40,6 +83,7 @@ uaaap.swu.edu.cn 拒绝 → 「未认证授权的服务」
 ## 目录
 
 - [重要变更](#-重要变更2026-12-02)
+  - [🔑 获取 token 的完整路径](#-获取-token-的完整路径三选一)
   - [⚠️ 使用须知](#️-使用须知重要)
 - [功能特性](#功能特性)
 - [最近更新](#最近更新)
@@ -68,9 +112,18 @@ uaaap.swu.edu.cn 拒绝 → 「未认证授权的服务」
 | 幂等去重 | 今日已签到直接返回，重复触发无副作用 |
 | 定时触发 | GitHub Actions + cron-job.org 外部触发（比 Actions 自带 `schedule` 准时）|
 | 手动触发 | `workflow_dispatch`，Actions 页面一键运行 |
-| 接口兼容 | 按 `prop` 字段名取值，学校接口改版不影响 |
+| **Token 诊断** | `check_token.bat` / `check_token.py` 只验证 token，不依赖打卡时段 |
+| 接口兼容 | 按 `prop` 取值；`getTransitionByToday` 已适配 query 参数改版 |
 
 ## 最近更新
+
+### 2026-12-03 · 修复 token 打卡的两个致命问题
+
+1. **`getTransitionByToday` 接口改版**：现在只认 **query 参数**（`pageNum`/`pageSize`），旧代码放在 body 里会返回 `code=13 方法参数不合法`。结果就是**即使 token 有效也会被误判为失效（返回码 6）**。已改为 query 参数。
+2. **补齐缺失的 `.bat`**：README 一直让双击 `get_token.bat` / `run_checkin.bat`，但这两个文件被 `.gitignore` 屏蔽、从未提交。现已补进仓库，并新增 `check_token.bat` 诊断 token。
+3. `get_token_from_browser.py`：同时读 **localStorage / sessionStorage**（没勾「记住我」时 token 在 sessionStorage），Chrome 在受限环境自动用 `--no-sandbox` 兼容模式重试。
+4. 提交失败不再谎报「签到成功」；接口异常新增返回码 `7`；Windows 控制台中文/emoji 乱码修正。
+5. `check_in.py` 失败时返回非零退出码（3/4/6/7），Actions 会变红，方便发现 token 过期；0/1/2/5 仍为 0。
 
 ### 2026-12-02 · 统一认证失效，改为扫码获取 token
 
@@ -102,7 +155,7 @@ uaaap.swu.edu.cn 拒绝 → 「未认证授权的服务」
 ```
 钉钉扫码登录 of.swu.edu.cn
         ↓
-浏览器 localStorage 得到 access_token（即 fighter-auth-token）
+浏览器 localStorage / sessionStorage 得到 access_token（即 fighter-auth-token）
         ↓
 配置到 GitHub Secret: SWU_TOKEN
         ↓
@@ -127,51 +180,63 @@ of.swu.edu.cn → 获取 state
 
 ### 方式一：双击 .bat 一键打卡（Windows 推荐）
 
-#### 首次使用：双击 `get_token.bat`
+> 需要 Python 3.8+ 和 Chrome / Edge。没有 Chrome 就按上面的「路径 B」手动取 token。
+
+#### 首次：双击 `get_token.bat`
 
 ```
 双击 get_token.bat
    ↓
-自动弹出 Chrome，打开 of.swu.edu.cn
+自动弹出独立 Chrome，打开 of.swu.edu.cn
    ↓
-你点「登录」→ 钉钉扫码
+点「登录」→ 钉钉扫码
    ↓
-自动读取 token → 保存到 .token_cache → 直接打卡
+自动读取 localStorage / sessionStorage 里的 access_token
+   ↓
+先验证学号 → 保存到 .token_cache → 尝试打卡
 ```
 
-看到 `签到成功。` 就完成了。
+看到 `✅ token 有效，学号: ...` 就成功了（token 保存在 `.token_cache`，已被 `.gitignore` 忽略，不会上传）。
 
 > 如果显示「今日暂无签到任务」，说明还没到打卡时段（21:00–23:30），到点后双击 `run_checkin.bat` 即可。
+> 如果常规启动连不上 Chrome 调试端口，脚本会自动改用 `--no-sandbox` 兼容模式重试——这是部分公司策略/远程桌面/沙箱环境的已知限制。
 
-#### 以后每天：双击 `run_checkin.bat`
+#### 每天：双击 `run_checkin.bat`
 
-直接用上次保存的 token 打卡，**不用再扫码**。
+直接读上次保存的 `.token_cache`，**不用再扫码**。退出码 0/1/2 为正常；`6` = token 失效，重新双击 `get_token.bat`。
+
+#### 只验证 token：双击 `check_token.bat`
+
+打印学号、宿舍地址、签到范围、今日任务，但**不提交打卡**，适合 token 刚换、或打卡失败时排查。
 
 #### 云端全自动（配一次，永久自动）
 
 把 token 配成 GitHub Secret，交给 Actions 每天自动跑：
 
-```bash
-gh secret set SWU_TOKEN -R 你的用户名/swu-checkin-fixed -b "你的token"
-```
-
-或网页：`Settings → Secrets and variables → Actions → New repository secret`，名称填 `SWU_TOKEN`。
+1. 仓库 → `Settings` → `Secrets and variables` → `Actions`
+2. `New repository secret`
+3. Name 填 `SWU_TOKEN`，Secret 填刚拿到的 token
+4. 保存后到 `Actions` 页面点一次 `Run workflow` 验证
 
 详见[方式二](#方式二github-actions--cron-joborg-定时签到)。
 
 #### 非 Windows / 想手动复制 token
 
-1. 浏览器打开 https://of.swu.edu.cn，点「登录」→ 钉钉扫码
-2. 按 `F12` → `Application`（应用）→ `Local Storage` → `https://of.swu.edu.cn`
-3. 找 key **`access_token`**，复制它的值（16 位字符）
-4. 设置环境变量后运行：
+1. 浏览器打开 <https://of.swu.edu.cn>，点「登录」→ 钉钉扫码
+2. 按 `F12` → `Console`，粘贴：
+   ```js
+   copy(localStorage.getItem('access_token')||sessionStorage.getItem('access_token'))
+   ```
+3. 把剪贴板内容写入仓库根目录的 `.token_cache`（一行，无引号/空格）
+4. 运行：
 
 ```powershell
 $env:SWU_TOKEN = "你复制的token"
 python check_in.py
 ```
 
-> **token 有效期**由学校服务器控制（通常几天到几周）。失效后日志会显示「登录凭证已失效」，重新双击 `get_token.bat` 扫码即可。
+> 也可以直接看 `F12` → `Application` → `Local Storage` / `Session Storage` → `access_token`。
+> **token 有效期**由学校服务器控制（通常几天到几周）。失效后日志显示「登录凭证已失效」（返回码 6），重新取一次即可。
 
 ### 方式二：GitHub Actions + cron-job.org 定时签到
 
@@ -187,7 +252,7 @@ Fork 本仓库，或新建自己的仓库后推送。
 
 | 名称 | 值 | 说明 |
 |------|-----|------|
-| `SWU_TOKEN` | 16 位 token | **当前推荐**，扫码获取 |
+| `SWU_TOKEN` | 扫码得到的 token（长度不固定） | **当前推荐**，扫码获取 |
 | `SWU_USERNAME` | 学号 | 备用，学校修复后可用 |
 | `SWU_PASSWORD` | 密码 | 备用，学校修复后可用 |
 
@@ -218,12 +283,12 @@ Fork 本仓库，或新建自己的仓库后推送。
 | **请求本体** | `{"ref":"main"}` |
 | **时区** | `Asia/Shanghai` |
 
-**频率建议：每天 21:05、22:05、23:05 各触发一次（北京时间）**
+**频率建议：每天 21:15、22:05、23:05 各触发一次（北京时间）**
 
 - 整点（21:00）学校服务器并发高，容易打卡失败，错开几分钟成功率更高
 - 多次触发不怕重复：脚本幂等（返回码 `2` = 今日已签到，自动跳过）
 
-如果时区设成 UTC，需要换算：北京时间 21:05 / 22:05 / 23:05 = UTC 13:05 / 14:05 / 15:05。
+如果时区设成 UTC，需要换算：北京时间 21:15 / 22:05 / 23:05 = UTC 13:15 / 14:05 / 15:05。
 
 #### Step 5 · 验证
 
@@ -252,11 +317,13 @@ Fork 本仓库，或新建自己的仓库后推送。
 > **何时恢复请关注学校官网通知**，本项目无法预知，也不做恢复时间的保证。
 >
 > 学校修复后，删除 `SWU_TOKEN` Secret 即可自动回退到本方式，代码无需改动。
+>
+> **2026-12-03 复查**：`check_login_status.py` 显示 `authorize` 已恢复 302；但 `exchange-token` 是否真正恢复仍需真实账号验证，所以暂不把密码方式作为主方案。
 
 #### 环境要求
 
 - Python 3.8+（CI 使用 3.11）
-- 依赖见 [`requirements.txt`](requirements.txt)：`requests` + `ddddocr`
+- 依赖见 [`requirements.txt`](requirements.txt)：`requests` + `websocket-client` + `ddddocr`
 
 #### 安装依赖
 
@@ -320,7 +387,7 @@ python check_login_status.py
 | cron-job.org 任务里的 URL | `https://api.github.com/repos/你的用户名/swu-checkin-fixed/...` |
 | GitHub Secrets | `SWU_TOKEN`（推荐）<br>或 `SWU_USERNAME` / `SWU_PASSWORD` |
 | 命令行里的 `-R` 参数 | `你的用户名/swu-checkin-fixed` |
-| 本地辅助脚本 `get_token.bat` / `run_checkin.bat` | 里面的 **Python 路径** |
+| 本地辅助脚本 `get_token.bat` / `run_checkin.bat` | 无需改：会优先用 `.venv`，其次 `py -3` / `python` |
 
 > 本文档示例里出现的 `rebornnight` 是作者账号，**复用时请换成你自己的 GitHub 用户名**。
 
@@ -335,8 +402,11 @@ python check_login_status.py
 | `4` | 连接错误或请求超时 |
 | `5` | 请假中，请检查是否有打卡任务 |
 | `6` | 登录凭证（token）已失效，请重新扫码获取 |
+| `7` | 学校接口返回异常（看日志里的 code/msg，常见于接口再次改版）|
 
 > 对应 `check_in()` 的返回值；直接运行 `python check_in.py` 会打印对应文案。
+>
+> **退出码**：`0/1/2/5`（正常/无需操作）→ 进程退出码 `0`；`3/4/6/7`（失败）→ 进程退出码与返回码相同。这样 GitHub Actions 会变红，不会再把失败显示成绿色。
 
 ## 常见问题
 
@@ -344,11 +414,34 @@ python check_login_status.py
 还没到打卡时段（21:00–23:30），学校尚未生成当日任务。到点后再跑即可。
 
 **Q：返回码 6 / 「登录凭证已失效」**
-token 过期了。重新扫码获取新 token，然后更新 Secret：
-`gh secret set SWU_TOKEN -R 你的用户名/swu-checkin-fixed -b "新token"`
+token 过期了。重新运行 `get_token.bat` 扫码，然后更新 Secret（网页：仓库 → Settings → Secrets and variables → Actions → `SWU_TOKEN` → Update）。本地则直接覆盖 `.token_cache`。
+
+**Q：README 说双击 `get_token.bat`，可我找不到这个文件 / 双击没反应**
+旧版仓库把 `get_token.bat`、`run_checkin.bat` 写进了 `.gitignore`，**文件根本没提交**，所以按 README 的「快捷方式」取 token 一定失败。现在这两个文件 + `check_token.bat` 已补进仓库：
+```bash
+git pull   # 或重新下载仓库
+```
+如果双击一闪而过，右键 →「编辑」确认里面的 Python 路径，或在命令行运行 `get_token.bat` 看报错。
+
+**Q：F12 里找不到 `access_token`**
+1. 确认地址栏是 `https://of.swu.edu.cn/` 且已登录（不是 `idm` / `uaaap` 登录页）；
+2. `Application` → `Local Storage` **和** `Session Storage` 都看一遍（未勾「记住我」时在 sessionStorage）；
+3. 还没有就用 `Network` → 任意 `/fighter-...` 请求 → `Request Headers` → 复制 `fighter-auth-token` 的值；
+4. 或者直接双击 `get_token.bat`，它会把两个 Storage 都扫一遍。
+
+**Q：token 怎么填？填哪里？**
+- 本地：仓库根目录新建 `.token_cache`，只写一行 token（无引号/空格）；或 `$env:SWU_TOKEN = "..."`；
+- 云端：GitHub Secret `SWU_TOKEN`；
+- 验证：双击 `check_token.bat`，能打印学号/宿舍/今日任务就是有效。
+
+**Q：token 明明有效，却返回 6 / 日志有 `code=13 方法参数不合法`**
+这是 2026-12-03 修掉的接口改版：`getTransitionByToday` 现在只认 query 参数。旧版把 `pageNum/pageSize` 放在 body 里，接口先报参数错误，脚本再把它误判成 token 失效。更新到本版本即可（`git pull`）。
+
+**Q：只想确认 token 还能不能用，不想打卡**
+双击 `check_token.bat`（或 `python check_token.py`）。它只查询学号/宿舍/今日任务，不提交打卡。
 
 **Q：账号密码明明是对的，为什么打卡失败？**
-2026-12 学校统一认证改了配置（`redirect_uri` 带 `:443` 被拒），密码登录链断了。这正是改用 token 的原因。
+2026-12-02 学校统一认证改了配置（`redirect_uri` 带 `:443` 被拒），密码登录链断了。2026-12-03 复查 `authorize` 已恢复 302，但 `exchange-token` 是否恢复仍需真实账号验证；因此仍建议先用 token 方式。
 
 **Q：为什么不能全自动（不用扫码）？**
 扫码登录走的是钉钉授权，必须手机确认。学校把密码登录修好后可以恢复到全自动。
@@ -375,19 +468,21 @@ token 过期了。重新扫码获取新 token，然后更新 Secret：
 
 ```
 ├── check_in.py                 # 主入口：签到主逻辑 + 返回码映射
-├── get_info.py                 # 登录链（uaaap→federal→idm）+ token 兑换 + 信息查询
+├── get_info.py                 # 登录链 + token 兑换 + 信息查询（含接口异常封装）
 ├── verify.py                   # 仅验证账号密码（登录链同上，不换 token）
 ├── des.py                      # 3DES 加密实现（strEnc），对应前端 JS 逻辑
 ├── get_token_from_browser.py   # 扫码后自动读取 token（CDP 接管浏览器）
+├── check_token.py              # 只验证 token：学号/宿舍/今日任务（不打卡）
 ├── check_login_status.py       # 检测学校登录是否恢复
-├── get_token.bat               # Windows：双击 → 扫码取 token → 自动打卡
+├── get_token.bat               # Windows：双击 → 扫码取 token → 自动验证/打卡
 ├── run_checkin.bat             # Windows：双击 → 用已有 token 打卡
-├── requirements.txt            # Python 依赖（requests + ddddocr）
+├── check_token.bat             # Windows：双击 → 只验证 token
+├── requirements.txt            # Python 依赖（requests + websocket-client + ddddocr）
 └── .github/workflows/
     └── checkin.yml             # GitHub Actions 签到任务（workflow_dispatch）
 ```
 
-> Windows 用户只需要两个 `.bat`：首次双击 `get_token.bat` 扫码，之后每天双击 `run_checkin.bat`。
+> Windows 用户只需要三个 `.bat`：首次双击 `get_token.bat` 扫码，之后每天双击 `run_checkin.bat`；怀疑 token 失效时双击 `check_token.bat`。
 
 ## 项目来源
 
